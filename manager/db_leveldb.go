@@ -17,6 +17,9 @@ func (b *leveldbAdapter) InitBucket(bucket string) (err error) {
 
 func (b *leveldbAdapter) Get(bucket string, key string) (v []byte, err error) {
 	v, err = b.db.Get([]byte(bucket+key), nil)
+	if err == leveldb.ErrNotFound {
+		err = ErrKeyNotFound
+	}
 	return
 }
 

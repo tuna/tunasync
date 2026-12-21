@@ -29,6 +29,9 @@ func (b *boltAdapter) Get(bucket string, key string) (v []byte, err error) {
 		v = bytes.Clone(bucket.Get([]byte(key)))
 		return nil
 	})
+	if v == nil {
+		err = ErrKeyNotFound
+	}
 	return
 }
 

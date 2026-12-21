@@ -21,7 +21,9 @@ func (b *redisAdapter) InitBucket(bucket string) (err error) {
 func (b *redisAdapter) Get(bucket string, key string) (v []byte, err error) {
 	var val string
 	val, err = b.db.HGet(ctx, bucket, key).Result()
-	if err == nil {
+	if err == redis.Nil {
+		err = ErrKeyNotFound
+	} else if err == nil {
 		v = []byte(val)
 	}
 	return

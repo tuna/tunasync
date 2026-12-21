@@ -18,7 +18,9 @@ func (b *badgerAdapter) Get(bucket string, key string) (v []byte, err error) {
 	b.db.View(func(tx *badger.Txn) error {
 		var item *badger.Item
 		item, err = tx.Get([]byte(bucket + key))
-		if item != nil {
+		if err == badger.ErrKeyNotFound {
+			err = ErrKeyNotFound
+		} else if err == nil && item != nil {
 			v, err = item.ValueCopy(nil)
 		}
 		return nil

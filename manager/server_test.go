@@ -6,12 +6,14 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -422,6 +424,126 @@ func TestHTTPServer(t *testing.T) {
 	})
 }
 
+type failingStatusWriter struct{ dbAdapter }
+
+func (f failingStatusWriter) UpdateMirrorStatus(string, string, MirrorStatus) (MirrorStatus, error) {
+	return MirrorStatus{}, fmt.Errorf("status write failed")
+}
+
+func TestJobStatusCommands(t *testing.T) {
+	for _, tc := range []struct {
+		cmd    CmdVerb
+		status SyncStatus
+	}{{CmdStop, Paused}, {CmdDisable, Disabled}} {
+		Convey(tc.cmd.String(), t, func() {
+			mr, err := miniredis.Run()
+			So(err, ShouldBeNil)
+			defer mr.Close()
+			db, err := makeDBAdapter("redis", "redis://"+mr.Addr())
+			So(err, ShouldBeNil)
+			defer db.Close()
+
+			cmds := make(chan WorkerCmd, 1)
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var cmd WorkerCmd
+				if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				cmds <- cmd
+				switch cmd.MirrorID {
+				case "missing":
+					w.WriteHeader(http.StatusNotFound)
+				case "unavailable":
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			defer worker.Close()
+			w, err := db.CreateWorker(WorkerStatus{ID: "worker", URL: worker.URL + "/cmd"})
+			So(err, ShouldBeNil)
+
+			s := &Manager{adapter: db}
+			r := gin.New()
+			r.POST("/cmd", s.handleClientCmd)
+			server := httptest.NewServer(r)
+			defer server.Close()
+			send := func(name string) int {
+				resp, err := PostJSON(server.URL+"/cmd", ClientCmd{Cmd: tc.cmd, WorkerID: w.ID, MirrorID: name}, nil)
+				So(err, ShouldBeNil)
+				defer resp.Body.Close()
+				return resp.StatusCode
+			}
+			checkForwarded := func(name string) {
+				So(cmds, ShouldHaveLength, 1)
+				got := <-cmds
+				So(got.Cmd, ShouldEqual, tc.cmd)
+				So(got.MirrorID, ShouldEqual, name)
+			}
+
+			Convey("let the worker decide before the first status report", func() {
+				for _, test := range []struct {
+					name string
+					code int
+				}{
+					{"queued", http.StatusOK},
+					{"missing", http.StatusNotFound},
+					{"unavailable", http.StatusServiceUnavailable},
+				} {
+					So(send(test.name), ShouldEqual, test.code)
+					checkForwarded(test.name)
+					jobs, err := db.ListAllMirrorStatus()
+					So(err, ShouldBeNil)
+					So(jobs, ShouldBeEmpty)
+				}
+			})
+
+			Convey("leave an old empty record untouched", func() {
+				_, err := db.UpdateMirrorStatus(w.ID, "queued", MirrorStatus{Status: Success})
+				So(err, ShouldBeNil)
+				So(send("queued"), ShouldEqual, http.StatusOK)
+				checkForwarded("queued")
+				got, err := db.GetMirrorStatus(w.ID, "queued")
+				So(err, ShouldBeNil)
+				So(got, ShouldResemble, MirrorStatus{Status: Success})
+			})
+
+			job := MirrorStatus{Name: "ubuntu", Worker: w.ID, IsMaster: true, Status: Success}
+			Convey("update a stored job even after removal from the worker", func() {
+				for _, name := range []string{"ubuntu", "missing"} {
+					job.Name = name
+					_, err := db.UpdateMirrorStatus(w.ID, name, job)
+					So(err, ShouldBeNil)
+					So(send(name), ShouldEqual, http.StatusOK)
+					checkForwarded(name)
+					got, err := db.GetMirrorStatus(w.ID, name)
+					So(err, ShouldBeNil)
+					want := job
+					want.Status = tc.status
+					So(got, ShouldResemble, want)
+				}
+			})
+
+			Convey("report a status read error", func() {
+				mr.Set(_statusBucketKey, "not a hash")
+				So(send(job.Name), ShouldEqual, http.StatusInternalServerError)
+				So(cmds, ShouldBeEmpty)
+			})
+
+			Convey("report a status write error", func() {
+				_, err := db.UpdateMirrorStatus(w.ID, job.Name, job)
+				So(err, ShouldBeNil)
+				s.adapter = failingStatusWriter{db}
+				So(send(job.Name), ShouldEqual, http.StatusInternalServerError)
+				So(cmds, ShouldBeEmpty)
+				got, err := db.GetMirrorStatus(w.ID, job.Name)
+				So(err, ShouldBeNil)
+				So(got, ShouldResemble, job)
+			})
+		})
+	}
+}
+
 type mockDBAdapter struct {
 	workerStore map[string]WorkerStatus
 	statusStore map[string]MirrorStatus
@@ -489,7 +611,7 @@ func (b *mockDBAdapter) GetMirrorStatus(workerID, mirrorID string) (MirrorStatus
 	status, ok := b.statusStore[id]
 	b.statusLock.RUnlock()
 	if !ok {
-		return MirrorStatus{}, fmt.Errorf("no mirror %s exists in worker %s", mirrorID, workerID)
+		return MirrorStatus{}, errMirrorNotFound
 	}
 	return status, nil
 }
