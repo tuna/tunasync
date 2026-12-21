@@ -413,6 +413,22 @@ func (s *Manager) updateMirrorSize(c *gin.Context) {
 	c.JSON(http.StatusOK, newStatus)
 }
 
+func (s *Manager) setJobStatus(workerID, mirrorID string, status SyncStatus) error {
+	s.rwmu.Lock()
+	defer s.rwmu.Unlock()
+
+	job, err := s.adapter.GetMirrorStatus(workerID, mirrorID)
+	if err != nil {
+		return err
+	}
+	if job.Name == "" {
+		return errMirrorNotFound
+	}
+	job.Status = status
+	_, err = s.adapter.UpdateMirrorStatus(workerID, mirrorID, job)
+	return err
+}
+
 func (s *Manager) handleClientCmd(c *gin.Context) {
 	var clientCmd ClientCmd
 	c.BindJSON(&clientCmd)
@@ -441,35 +457,34 @@ func (s *Manager) handleClientCmd(c *gin.Context) {
 		Options:  clientCmd.Options,
 	}
 
-	// update job status, even if the job did not disable successfully,
-	// this status should be set as disabled
-	s.rwmu.RLock()
-	curStat, _ := s.adapter.GetMirrorStatus(clientCmd.WorkerID, clientCmd.MirrorID)
-	s.rwmu.RUnlock()
-	changed := false
+	// Persist the status even if the worker has already removed the job.
 	switch clientCmd.Cmd {
 	case CmdDisable:
-		curStat.Status = Disabled
-		changed = true
+		err = s.setJobStatus(workerID, clientCmd.MirrorID, Disabled)
 	case CmdStop:
-		curStat.Status = Paused
-		changed = true
+		err = s.setJobStatus(workerID, clientCmd.MirrorID, Paused)
 	}
-	if changed {
-		s.rwmu.Lock()
-		s.adapter.UpdateMirrorStatus(clientCmd.WorkerID, clientCmd.MirrorID, curStat)
-		s.rwmu.Unlock()
+	// A queued job may not have reported its first status yet.
+	missingStatus := errors.Is(err, errMirrorNotFound)
+	if err != nil && !missingStatus {
+		s.returnErrJSON(c, http.StatusInternalServerError, err)
+		return
 	}
 
 	logger.Noticef("Posting command '%s %s' to <%s>", clientCmd.Cmd, clientCmd.MirrorID, clientCmd.WorkerID)
 	// post command to worker
-	_, err = PostJSON(workerURL, workerCmd, s.httpClient)
+	resp, err := PostJSON(workerURL, workerCmd, s.httpClient)
 	if err != nil {
 		err := fmt.Errorf("post command to worker %s(%s) fail: %s", workerID, workerURL, err.Error())
 		c.Error(err)
 		s.returnErrJSON(c, http.StatusInternalServerError, err)
 		return
 	}
-	// TODO: check response for success
+	defer resp.Body.Close()
+	if missingStatus && resp.StatusCode >= http.StatusMultipleChoices {
+		err := fmt.Errorf("worker %q rejected %s for mirror %q: %s", workerID, clientCmd.Cmd, clientCmd.MirrorID, resp.Status)
+		s.returnErrJSON(c, resp.StatusCode, err)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{_infoKey: "successfully send command to worker " + workerID})
 }

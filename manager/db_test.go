@@ -2,6 +2,7 @@ package manager
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -113,6 +114,11 @@ func DBAdapterTest(db dbAdapter) {
 			So(err, ShouldBeNil)
 
 		}
+
+		Convey("get a mirror on the wrong worker", func() {
+			_, err := db.GetMirrorStatus(testWorkerIDs[1], status[0].Name)
+			So(errors.Is(err, errMirrorNotFound), ShouldBeTrue)
+		})
 
 		Convey("get mirror status", func() {
 			m, err := db.GetMirrorStatus(testWorkerIDs[0], status[0].Name)

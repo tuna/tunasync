@@ -15,6 +15,8 @@ import (
 	. "github.com/tuna/tunasync/internal"
 )
 
+var errMirrorNotFound = errors.New("mirror not found")
+
 type dbAdapter interface {
 	Init() error
 	ListWorkers() ([]WorkerStatus, error)
@@ -186,11 +188,13 @@ func (b *kvDBAdapter) UpdateMirrorStatus(workerID, mirrorID string, status Mirro
 
 func (b *kvDBAdapter) GetMirrorStatus(workerID, mirrorID string) (m MirrorStatus, err error) {
 	id := mirrorID + "/" + workerID
-	var v []byte
-	v, err = b.db.Get(_statusBucketKey, id)
-	if v == nil {
-		err = fmt.Errorf("no mirror '%s' exists in worker '%s'", mirrorID, workerID)
-	} else if err == nil {
+	v, err := b.db.Get(_statusBucketKey, id)
+	// Bolt returns a nil value for missing keys. The other backends return errors.
+	if (err == nil && v == nil) || errors.Is(err, redis.Nil) ||
+		errors.Is(err, badger.ErrKeyNotFound) || errors.Is(err, leveldb.ErrNotFound) {
+		return m, fmt.Errorf("%w: %q on worker %q", errMirrorNotFound, mirrorID, workerID)
+	}
+	if err == nil {
 		err = json.Unmarshal(v, &m)
 	}
 	return
