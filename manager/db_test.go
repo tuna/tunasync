@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	bolterrors "go.etcd.io/bbolt/errors"
+
 	. "github.com/smartystreets/goconvey/convey"
 	. "github.com/tuna/tunasync/internal"
 )
@@ -238,6 +240,21 @@ func TestDBAdapter(t *testing.T) {
 
 		DBAdapterTest(leveldbDB)
 	})
+}
+
+func TestBoltMirrorStatusPreservesReadError(t *testing.T) {
+	db, err := makeDBAdapter("bolt", filepath.Join(t.TempDir(), "bolt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = db.GetMirrorStatus("worker", "debian")
+	if !errors.Is(err, bolterrors.ErrDatabaseNotOpen) {
+		t.Fatalf("GetMirrorStatus on closed BoltDB returned %v, want %v", err, bolterrors.ErrDatabaseNotOpen)
+	}
 }
 
 func TestBoltValuesOutliveTx(t *testing.T) {
