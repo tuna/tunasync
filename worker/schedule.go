@@ -20,15 +20,25 @@ type jobScheduleInfo struct {
 	nextScheduled time.Time
 }
 
-func timeLessThan(l, r interface{}) bool {
-	tl := l.(time.Time)
-	tr := r.(time.Time)
-	return tl.Before(tr)
+// scheduleKey orders the queue by time. The job name keeps jobs apart
+// which are scheduled at the same time.
+type scheduleKey struct {
+	schedTime time.Time
+	jobName   string
+}
+
+func scheduleKeyLessThan(l, r interface{}) bool {
+	kl := l.(scheduleKey)
+	kr := r.(scheduleKey)
+	if kl.schedTime.Equal(kr.schedTime) {
+		return kl.jobName < kr.jobName
+	}
+	return kl.schedTime.Before(kr.schedTime)
 }
 
 func newScheduleQueue() *scheduleQueue {
 	queue := new(scheduleQueue)
-	queue.list = skiplist.NewCustomMap(timeLessThan)
+	queue.list = skiplist.NewCustomMap(scheduleKeyLessThan)
 	queue.jobs = make(map[string]bool)
 	return queue
 }
@@ -41,7 +51,7 @@ func (q *scheduleQueue) GetJobs() (jobs []jobScheduleInfo) {
 		cj := cur.Value().(*mirrorJob)
 		jobs = append(jobs, jobScheduleInfo{
 			cj.Name(),
-			cur.Key().(time.Time),
+			cur.Key().(scheduleKey).schedTime,
 		})
 	}
 	return
@@ -55,7 +65,7 @@ func (q *scheduleQueue) AddJob(schedTime time.Time, job *mirrorJob) {
 		q.unsafeRemove(job.Name())
 	}
 	q.jobs[job.Name()] = true
-	q.list.Set(schedTime, job)
+	q.list.Set(scheduleKey{schedTime, job.Name()}, job)
 	logger.Debugf("Added job %s @ %v", job.Name(), schedTime)
 }
 
@@ -70,7 +80,7 @@ func (q *scheduleQueue) Pop() *mirrorJob {
 	}
 	defer first.Close()
 
-	t := first.Key().(time.Time)
+	t := first.Key().(scheduleKey).schedTime
 	if t.Before(time.Now()) {
 		job := first.Value().(*mirrorJob)
 		q.list.Delete(first.Key())
