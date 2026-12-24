@@ -192,6 +192,34 @@ func TestWorker(t *testing.T) {
 
 			startWorkerThenStop(&workerCfg, dummyTester)
 		})
+		Convey("with a ping for a scheduled job", func(ctx C) {
+			workerCfg.Mirrors = []mirrorConfig{
+				{
+					Name:     "job-ping",
+					Provider: provCommand,
+					Command:  "ls",
+				},
+			}
+
+			scheduled := 0
+			pingTester := func(w *Worker) {
+				for {
+					select {
+					case data := <-recvDataChan:
+						if _, ok := data.(MirrorSchedules); ok {
+							sendCommandToWorker(w.URL(), httpClient, CmdPing, "job-ping")
+							scheduled = len(w.schedule.GetJobs())
+							return
+						}
+					case <-time.After(2 * time.Second):
+						return
+					}
+				}
+			}
+
+			startWorkerThenStop(&workerCfg, pingTester)
+			So(scheduled, ShouldEqual, 1)
+		})
 		Convey("with several jobs", func(ctx C) {
 			workerCfg.Mirrors = []mirrorConfig{
 				{
