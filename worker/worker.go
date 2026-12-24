@@ -210,9 +210,11 @@ func (w *Worker) makeHTTPServer() {
 			return
 		}
 
-		// No matter what command, the existing job
-		// schedule should be flushed
-		w.schedule.Remove(job.Name())
+		// Any command that changes the state of the job
+		// flushes its existing schedule
+		if cmd.Cmd != CmdPing {
+			w.schedule.Remove(job.Name())
+		}
 
 		// if job disabled, start them first
 		switch cmd.Cmd {
