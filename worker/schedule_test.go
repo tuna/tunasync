@@ -93,8 +93,12 @@ func TestScheduleSnapshotDuringUpdates(t *testing.T) {
 	queue.AddJob(want.nextScheduled, job)
 
 	const updates = 100
+	started := make(chan struct{})
+	done := make(chan struct{})
 	var writer sync.WaitGroup
 	writer.Go(func() {
+		defer close(done)
+		close(started)
 		for range updates {
 			queue.Remove(want.jobName)
 			queue.AddJob(want.nextScheduled, job)
@@ -102,13 +106,18 @@ func TestScheduleSnapshotDuringUpdates(t *testing.T) {
 	})
 	defer writer.Wait()
 
-	for range updates {
+	<-started
+	for {
 		jobs := queue.GetJobs()
-		if len(jobs) == 0 {
-			continue
-		}
-		if len(jobs) != 1 || jobs[0] != want {
+		if len(jobs) != 0 && (len(jobs) != 1 || jobs[0] != want) {
 			t.Fatalf("GetJobs() = %v, want an empty snapshot or [%v]", jobs, want)
+		}
+
+		// Take a snapshot before synchronizing with the completed writer.
+		select {
+		case <-done:
+			return
+		default:
 		}
 	}
 }
