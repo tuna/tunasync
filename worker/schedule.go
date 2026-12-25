@@ -44,14 +44,17 @@ func newScheduleQueue() *scheduleQueue {
 }
 
 func (q *scheduleQueue) GetJobs() (jobs []jobScheduleInfo) {
+	q.Lock()
+	defer q.Unlock()
+
 	cur := q.list.Iterator()
 	defer cur.Close()
 
 	for cur.Next() {
-		cj := cur.Value().(*mirrorJob)
+		key := cur.Key().(scheduleKey)
 		jobs = append(jobs, jobScheduleInfo{
-			cj.Name(),
-			cur.Key().(scheduleKey).schedTime,
+			jobName:       key.jobName,
+			nextScheduled: key.schedTime,
 		})
 	}
 	return

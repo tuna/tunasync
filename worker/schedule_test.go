@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -79,4 +80,35 @@ func TestSchedule(t *testing.T) {
 		})
 
 	})
+}
+
+func TestScheduleSnapshotDuringUpdates(t *testing.T) {
+	queue := newScheduleQueue()
+	provider, err := newCmdProvider(cmdConfig{name: "scheduled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := newMirrorJob(provider)
+	want := jobScheduleInfo{jobName: job.Name(), nextScheduled: time.Now()}
+	queue.AddJob(want.nextScheduled, job)
+
+	const updates = 100
+	var writer sync.WaitGroup
+	writer.Go(func() {
+		for range updates {
+			queue.Remove(want.jobName)
+			queue.AddJob(want.nextScheduled, job)
+		}
+	})
+	defer writer.Wait()
+
+	for range updates {
+		jobs := queue.GetJobs()
+		if len(jobs) == 0 {
+			continue
+		}
+		if len(jobs) != 1 || jobs[0] != want {
+			t.Fatalf("GetJobs() = %v, want an empty snapshot or [%v]", jobs, want)
+		}
+	}
 }
