@@ -1,9 +1,14 @@
 package worker
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -15,6 +20,94 @@ type workTestFunc func(*Worker)
 
 var managerPort = 5001
 var workerPort = 5002
+
+type haltTestManager struct {
+	resume chan struct{}
+	status MirrorStatus
+}
+
+func (m *haltTestManager) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost {
+		defer req.Body.Close()
+		if strings.HasSuffix(req.URL.Path, "/schedules") {
+			if m.resume != nil {
+				<-m.resume
+			}
+		} else if err := json.NewDecoder(req.Body).Decode(&m.status); err != nil {
+			return nil, err
+		}
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("[]"))}, nil
+}
+
+type failingHaltProvider struct{ cmdProvider }
+
+func (*failingHaltProvider) Run(started chan empty) error {
+	return errors.New("sync failed")
+}
+
+func newHaltTestWorker(manager *haltTestManager) (*Worker, *mirrorJob) {
+	w := NewTUNASyncWorker(&Config{
+		Global:  globalConfig{Name: "dut", Concurrent: 1},
+		Manager: managerConfig{APIBase: "http://manager"},
+	})
+	w.httpClient = &http.Client{Transport: manager}
+	provider := &failingHaltProvider{}
+	provider.baseProvider.name = "mirror"
+	provider.baseProvider.retry = 1
+	return w, w.addJob(provider)
+}
+
+func TestHaltWithPendingStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager := &haltTestManager{resume: make(chan struct{})}
+		w, job := newHaltTestWorker(manager)
+		w.managerChan = make(chan jobMessage, 1)
+
+		exited := make(chan struct{})
+		go func() {
+			w.runSchedule()
+			close(exited)
+		}()
+		// Hold the initial schedule upload so PreSyncing fills the channel
+		// and Syncing blocks. The job still needs to report Failed to exit.
+		synctest.Wait()
+		job.ctrlChan <- jobStart
+		synctest.Wait()
+		go w.Halt()
+		synctest.Wait()
+		if job.State() != stateHalting || len(w.managerChan) != cap(w.managerChan) {
+			t.Error("expected a halting job with a full status channel")
+		}
+		if w.L.TryLock() {
+			w.L.Unlock()
+		} else {
+			t.Error("Halt held the worker lock while waiting for the job")
+			// Free a slot so even a broken Halt can finish during cleanup.
+			<-w.managerChan
+		}
+		close(manager.resume)
+		select {
+		case <-exited:
+		case <-time.After(time.Second):
+			t.Fatal("scheduler did not exit after the manager resumed")
+		}
+		if manager.status.Name != job.Name() || manager.status.Status != Failed {
+			t.Fatalf("missing final failure status: %+v", manager.status)
+		}
+	})
+}
+
+func TestHaltBeforeSchedulerStarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, job := newHaltTestWorker(&haltTestManager{})
+		// A command arrived before the job had a receiver.
+		job.ctrlChan <- jobStart
+		w.Halt()
+		w.Halt()
+		w.runSchedule()
+	})
+}
 
 func makeMockManagerServer(recvData chan interface{}) *gin.Engine {
 	r := gin.Default()

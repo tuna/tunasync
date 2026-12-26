@@ -3,7 +3,6 @@ package worker
 import (
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,13 +43,10 @@ const (
 	stateHalting
 )
 
-// use to ensure all jobs are finished before
-// worker exit
-var jobsDone sync.WaitGroup
-
 type mirrorJob struct {
 	provider mirrorProvider
 	ctrlChan chan ctrlAction
+	stopping <-chan empty
 	disabled chan empty
 	state    uint32
 	size     string
@@ -85,6 +81,25 @@ func (m *mirrorJob) SetProvider(provider mirrorProvider) error {
 	return nil
 }
 
+// waitForControl waits for a command, completion of the active run, or
+// shutdown. A nil done channel means the job is idle.
+func (m *mirrorJob) waitForControl(done <-chan empty) (ctrlAction, bool) {
+	select {
+	case <-done:
+		return 0, false
+	case cmd := <-m.ctrlChan:
+		return cmd, true
+	case <-m.stopping:
+		// Keep commands already in the queue ahead of the shutdown signal.
+		select {
+		case cmd := <-m.ctrlChan:
+			return cmd, true
+		default:
+			return jobHalt, true
+		}
+	}
+}
+
 // runMirrorJob is the goroutine where syncing job runs in
 // arguments:
 //
@@ -95,12 +110,8 @@ func (m *mirrorJob) SetProvider(provider mirrorProvider) error {
 //
 // TODO: message struct for managerChan
 func (m *mirrorJob) Run(managerChan chan<- jobMessage, semaphore chan empty) error {
-	jobsDone.Add(1)
 	m.disabled = make(chan empty)
-	defer func() {
-		close(m.disabled)
-		jobsDone.Done()
-	}()
+	defer close(m.disabled)
 
 	provider := m.provider
 
@@ -258,15 +269,19 @@ func (m *mirrorJob) Run(managerChan chan<- jobMessage, semaphore chan empty) err
 	bypassSemaphore := make(chan empty, 1)
 	for {
 		if m.State() == stateReady {
+			select {
+			case <-m.stopping:
+				return nil
+			default:
+			}
 			kill := make(chan empty)
 			jobDone := make(chan empty)
 			go runJob(kill, jobDone, bypassSemaphore)
 
 		_wait_for_job:
-			select {
-			case <-jobDone:
+			if ctrl, ok := m.waitForControl(jobDone); !ok {
 				logger.Debug("job done")
-			case ctrl := <-m.ctrlChan:
+			} else {
 				switch ctrl {
 				case jobStop:
 					m.SetState(statePaused)
@@ -300,12 +315,13 @@ func (m *mirrorJob) Run(managerChan chan<- jobMessage, semaphore chan empty) err
 				default:
 					// TODO: implement this
 					close(kill)
+					<-jobDone
 					return nil
 				}
 			}
 		}
 
-		ctrl := <-m.ctrlChan
+		ctrl, _ := m.waitForControl(nil)
 		switch ctrl {
 		case jobStop:
 			m.SetState(statePaused)
