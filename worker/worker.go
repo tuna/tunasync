@@ -20,7 +20,9 @@ type Worker struct {
 
 	managerChan chan jobMessage
 	semaphore   chan empty
-	exit        chan empty
+	stopping    chan empty
+	haltOnce    sync.Once
+	jobsDone    sync.WaitGroup
 
 	schedule   *scheduleQueue
 	httpEngine *gin.Engine
@@ -40,7 +42,7 @@ func NewTUNASyncWorker(cfg *Config) *Worker {
 
 		managerChan: make(chan jobMessage, 32),
 		semaphore:   make(chan empty, cfg.Global.Concurrent),
-		exit:        make(chan empty),
+		stopping:    make(chan empty),
 
 		schedule: newScheduleQueue(),
 	}
@@ -72,19 +74,36 @@ func (w *Worker) Run() {
 	w.runSchedule()
 }
 
-// Halt stops all jobs
-func (w *Worker) Halt() {
-	w.L.Lock()
-	logger.Notice("Stopping all the jobs")
-	for _, job := range w.jobs {
-		if job.State() != stateDisabled {
-			job.ctrlChan <- jobHalt
-		}
+// startJob registers the job under w.L so Halt cannot miss it.
+func (w *Worker) startJob(job *mirrorJob) {
+	w.jobsDone.Go(func() {
+		job.Run(w.managerChan, w.semaphore)
+	})
+}
+
+func (w *Worker) isStopping() bool {
+	select {
+	case <-w.stopping:
+		return true
+	default:
+		return false
 	}
-	jobsDone.Wait()
-	logger.Notice("All the jobs are stopped")
-	w.L.Unlock()
-	close(w.exit)
+}
+
+// Halt stops all jobs and lets the scheduler drain their final status updates.
+func (w *Worker) Halt() {
+	w.haltOnce.Do(func() {
+		w.L.Lock()
+		// Signal all jobs even if their command queues are full.
+		close(w.stopping)
+		w.L.Unlock()
+
+		logger.Notice("Stopping all the jobs")
+		// The scheduler needs w.L to drain status messages while jobs exit.
+		w.jobsDone.Wait()
+		close(w.managerChan)
+		logger.Notice("All the jobs are stopped")
+	})
 }
 
 // ReloadMirrorConfig refresh the providers and jobs
@@ -93,6 +112,9 @@ func (w *Worker) Halt() {
 func (w *Worker) ReloadMirrorConfig(newMirrors []mirrorConfig) {
 	w.L.Lock()
 	defer w.L.Unlock()
+	if w.isStopping() {
+		return
+	}
 	logger.Info("Reloading mirror configs")
 
 	oldMirrors := w.cfg.Mirrors
@@ -129,10 +151,10 @@ func (w *Worker) ReloadMirrorConfig(newMirrors []mirrorConfig) {
 				job.SetState(stateDisabled)
 			} else if jobState == statePaused {
 				job.SetState(statePaused)
-				go job.Run(w.managerChan, w.semaphore)
+				w.startJob(job)
 			} else {
 				job.SetState(stateNone)
-				go job.Run(w.managerChan, w.semaphore)
+				w.startJob(job)
 				w.schedule.AddJob(time.Now(), job)
 			}
 			logger.Noticef("Reloaded job %s", name)
@@ -143,12 +165,9 @@ func (w *Worker) ReloadMirrorConfig(newMirrors []mirrorConfig) {
 		if op.diffOp != diffAdd {
 			continue
 		}
-		provider := newMirrorProvider(op.mirCfg, w.cfg)
-		job := newMirrorJob(provider)
-		w.jobs[provider.Name()] = job
-
+		job := w.addJob(newMirrorProvider(op.mirCfg, w.cfg))
 		job.SetState(stateNone)
-		go job.Run(w.managerChan, w.semaphore)
+		w.startJob(job)
 		w.schedule.AddJob(time.Now(), job)
 		logger.Noticef("New job %s", job.Name())
 	}
@@ -158,10 +177,15 @@ func (w *Worker) ReloadMirrorConfig(newMirrors []mirrorConfig) {
 
 func (w *Worker) initJobs() {
 	for _, mirror := range w.cfg.Mirrors {
-		// Create Provider
-		provider := newMirrorProvider(mirror, w.cfg)
-		w.jobs[provider.Name()] = newMirrorJob(provider)
+		w.addJob(newMirrorProvider(mirror, w.cfg))
 	}
+}
+
+func (w *Worker) addJob(provider mirrorProvider) *mirrorJob {
+	job := newMirrorJob(provider)
+	job.stopping = w.stopping
+	w.jobs[job.Name()] = job
+	return job
 }
 
 func (w *Worker) disableJob(job *mirrorJob) {
@@ -180,6 +204,10 @@ func (w *Worker) makeHTTPServer() {
 	s.POST("/", func(c *gin.Context) {
 		w.L.Lock()
 		defer w.L.Unlock()
+		if w.isStopping() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"msg": "Worker is stopping"})
+			return
+		}
 
 		var cmd WorkerCmd
 
@@ -220,7 +248,7 @@ func (w *Worker) makeHTTPServer() {
 		switch cmd.Cmd {
 		case CmdStart, CmdRestart:
 			if job.State() == stateDisabled {
-				go job.Run(w.managerChan, w.semaphore)
+				w.startJob(job)
 			}
 		}
 		switch cmd.Cmd {
@@ -273,8 +301,12 @@ func (w *Worker) runHTTPServer() {
 	}
 }
 
-func (w *Worker) runSchedule() {
+func (w *Worker) initSchedule() {
 	w.L.Lock()
+	defer w.L.Unlock()
+	if w.isStopping() {
+		return
+	}
 
 	mirrorList := w.fetchJobStatus()
 	unset := make(map[string]bool)
@@ -293,11 +325,11 @@ func (w *Worker) runSchedule() {
 				continue
 			case Paused:
 				job.SetState(statePaused)
-				go job.Run(w.managerChan, w.semaphore)
+				w.startJob(job)
 				continue
 			default:
 				job.SetState(stateNone)
-				go job.Run(w.managerChan, w.semaphore)
+				w.startJob(job)
 				stime := m.LastUpdate.Add(job.provider.Interval())
 				logger.Debugf("Scheduling job %s @%s", job.Name(), stime.Format("2006-01-02 15:04:05"))
 				w.schedule.AddJob(stime, job)
@@ -310,19 +342,25 @@ func (w *Worker) runSchedule() {
 	for name := range unset {
 		job := w.jobs[name]
 		job.SetState(stateNone)
-		go job.Run(w.managerChan, w.semaphore)
+		w.startJob(job)
 		w.schedule.AddJob(time.Now(), job)
 	}
+}
 
-	w.L.Unlock()
+func (w *Worker) runSchedule() {
+	w.initSchedule()
+	if !w.isStopping() {
+		w.updateSchedInfo(w.schedule.GetJobs())
+	}
 
-	schedInfo := w.schedule.GetJobs()
-	w.updateSchedInfo(schedInfo)
-
-	tick := time.NewTicker(5 * time.Second).C
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
 	for {
 		select {
-		case jobMsg := <-w.managerChan:
+		case jobMsg, open := <-w.managerChan:
+			if !open {
+				return
+			}
 			// got status update from job
 			w.L.Lock()
 			job, ok := w.jobs[jobMsg.name]
@@ -332,16 +370,20 @@ func (w *Worker) runSchedule() {
 				continue
 			}
 
-			if (job.State() != stateReady) && (job.State() != stateHalting) {
+			// Ignore cancellation reports from paused or disabled jobs.
+			state := job.State()
+			if state != stateReady && state != stateHalting {
 				logger.Infof("Job %s state is not ready, skip adding new schedule", jobMsg.name)
 				continue
 			}
+			if w.isStopping() && jobMsg.status != Failed && jobMsg.status != Success {
+				continue
+			}
 
-			// syncing status is only meaningful when job
-			// is running. If it's paused or disabled
-			// a sync failure signal would be emitted
-			// which needs to be ignored
 			w.updateStatus(job, jobMsg)
+			if w.isStopping() {
+				continue
+			}
 
 			// only successful or the final failure msg
 			// can trigger scheduling
@@ -355,31 +397,17 @@ func (w *Worker) runSchedule() {
 				w.schedule.AddJob(schedTime, job)
 			}
 
-			schedInfo = w.schedule.GetJobs()
-			w.updateSchedInfo(schedInfo)
+			w.updateSchedInfo(w.schedule.GetJobs())
 
-		case <-tick:
+		case <-tick.C:
+			if w.isStopping() {
+				continue
+			}
 			// check schedule every 5 seconds
 			if job := w.schedule.Pop(); job != nil {
-				job.ctrlChan <- jobStart
-			}
-		case <-w.exit:
-			// flush status update messages
-			w.L.Lock()
-			defer w.L.Unlock()
-			for {
 				select {
-				case jobMsg := <-w.managerChan:
-					logger.Debugf("status update from %s", jobMsg.name)
-					job, ok := w.jobs[jobMsg.name]
-					if !ok {
-						continue
-					}
-					if jobMsg.status == Failed || jobMsg.status == Success {
-						w.updateStatus(job, jobMsg)
-					}
-				default:
-					return
+				case job.ctrlChan <- jobStart:
+				case <-w.stopping:
 				}
 			}
 		}
